@@ -9,6 +9,7 @@ import sys
 import pymysql
 import json
 import logging
+import threading
 from typing import List, Dict, Optional
 from datetime import datetime, date
 from typing import Optional, Dict, Any
@@ -31,6 +32,10 @@ except ImportError:
 
 # 全局连接池实例（懒加载）
 _global_db_pool = None
+
+# 全局监控实例缓存（按爬虫名缓存，避免单例模式导致的并发问题）
+_monitor_instances: Dict[str, 'SpiderMonitorDB'] = {}
+_monitor_instances_lock = threading.Lock()
 
 
 def _get_db_pool(db_config: Dict[str, Any]) -> 'Optional[PooledDB]':
@@ -99,6 +104,9 @@ class SpiderMonitorDB:
         self.connection = None
         self.current_run_id = None
         self._is_pool_connection = False  # 标记是否使用连接池连接
+        # 同一实例可能被 Scrapy 多个线程（Item Pipeline / 下载线程）同时调用，
+        # 所有复用 self.connection 的读写都需要串行化，否则会出现游标交错和读改写丢失更新。
+        self._lock = threading.RLock()
         
     def connect(self):
         """建立数据库连接（支持连接池模式）"""
@@ -164,55 +172,59 @@ class SpiderMonitorDB:
     def start_run(self, spider_name: str, log_file: str = None, stats_file: str = None) -> int:
         """
         记录爬虫开始运行
-        
+
         Returns:
             run_id: 本次运行的记录ID
         """
-        if not self._ensure_connection():
-            return None
+        with self._lock:
+            if not self._ensure_connection():
+                return None
 
-        try:
-            today = date.today()
-            
-            # 查询今日该爬虫已运行次数
-            with self.connection.cursor() as cursor:
-                cursor.execute(
-                    "SELECT COUNT(*) as count FROM spider_run_logs WHERE spider_name = %s AND run_date = %s",
-                    (spider_name, today)
-                )
-                result = cursor.fetchone()
-                run_index = result['count'] + 1 if result else 1
-            
-            # 插入运行记录
-            # 如果提供了 log_file，先配置日志（尽量不抛出异常）
-            if log_file and setup_spider_logging:
-                try:
-                    setup_spider_logging(log_file)
-                except Exception:
-                    pass
+            try:
+                today = date.today()
 
-            with self.connection.cursor() as cursor:
-                cursor.execute("""
-                    INSERT INTO spider_run_logs 
-                    (spider_name, run_date, run_index, start_time, status, log_file, stats_file)
-                    VALUES (%s, %s, %s, NOW(), 'running', %s, %s)
-                """, (spider_name, today, run_index, log_file, stats_file))
-                
-                self.connection.commit()
-                self.current_run_id = cursor.lastrowid
-                logger.info(f"[MonitorDB] {spider_name} 第{run_index}次运行开始，记录ID: {self.current_run_id}")
-                return self.current_run_id
-                
-        except Exception as e:
-            logger.error(f"[MonitorDB] 记录运行开始失败: {e}")
-            return None
-    
-    def end_run(self, run_id: int, status: str = 'success', items_crawled: int = 0, 
+                # 查询今日该爬虫已运行次数
+                with self.connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT COUNT(*) as count FROM spider_run_logs WHERE spider_name = %s AND run_date = %s",
+                        (spider_name, today)
+                    )
+                    result = cursor.fetchone()
+                    run_index = result['count'] + 1 if result else 1
+
+                # 插入运行记录
+                # 如果提供了 log_file，先配置日志（尽量不抛出异常）
+                if log_file and setup_spider_logging:
+                    try:
+                        setup_spider_logging(log_file)
+                    except Exception:
+                        pass
+
+                with self.connection.cursor() as cursor:
+                    cursor.execute("""
+                        INSERT INTO spider_run_logs
+                        (spider_name, run_date, run_index, start_time, status, log_file, stats_file)
+                        VALUES (%s, %s, %s, NOW(), 'running', %s, %s)
+                    """, (spider_name, today, run_index, log_file, stats_file))
+
+                    self.connection.commit()
+                    self.current_run_id = cursor.lastrowid
+                    logger.info(f"[MonitorDB] {spider_name} 第{run_index}次运行开始，记录ID: {self.current_run_id}")
+                    return self.current_run_id
+
+            except Exception as e:
+                logger.error(f"[MonitorDB] 记录运行开始失败: {e}")
+                return None
+
+    def end_run(self, run_id: int, status: str = 'success', items_crawled: int = 0,
                 items_stored: int = None, error_count: int = 0, warning_count: int = 0,
                 timeout_count: int = 0, close_reason: str = None):
         """
         记录爬虫运行结束
-        
+
+        重要：items_stored 默认（None）由 Pipeline 逐条原子累加，end_run 不再写入该字段，
+        因此爬虫异常结束、或多个 item 并发累加时，已插入的行数仍会完整保留。
+
         Args:
             run_id: 运行记录ID
             status: 结束状态 (success/failed/stopped)
@@ -223,53 +235,57 @@ class SpiderMonitorDB:
             timeout_count: 超时次数
             close_reason: 关闭原因
         """
-        if not run_id or not self._ensure_connection():
+        if not run_id:
             return False
-        
-        try:
-            with self.connection.cursor() as cursor:
-                # 如果 items_stored 为 None，则不更新该字段，保留 Pipeline 累积的值
-                if items_stored is None:
-                    cursor.execute("""
-                        UPDATE spider_run_logs 
-                        SET end_time = NOW(),
-                            status = %s,
-                            duration_seconds = TIMESTAMPDIFF(SECOND, start_time, NOW()),
-                            items_crawled = %s,
-                            error_count = %s,
-                            warning_count = %s,
-                            timeout_count = %s,
-                            close_reason = %s
-                        WHERE id = %s
-                    """, (status, items_crawled, error_count, warning_count, 
-                          timeout_count, close_reason, run_id))
-                else:
-                    cursor.execute("""
-                        UPDATE spider_run_logs 
-                        SET end_time = NOW(),
-                            status = %s,
-                            duration_seconds = TIMESTAMPDIFF(SECOND, start_time, NOW()),
-                            items_crawled = %s,
-                            items_stored = %s,
-                            error_count = %s,
-                            warning_count = %s,
-                            timeout_count = %s,
-                            close_reason = %s
-                        WHERE id = %s
-                    """, (status, items_crawled, items_stored, error_count, warning_count, 
-                          timeout_count, close_reason, run_id))
-                
-                self.connection.commit()
-                
-                # 更新每日统计
-                self._update_daily_stats(run_id)
-                
-                logger.info(f"[MonitorDB] 运行记录{run_id}结束，状态: {status}")
-                return True
-                
-        except Exception as e:
-            logger.error(f"[MonitorDB] 记录运行结束失败: {e}")
-            return False
+
+        with self._lock:
+            if not self._ensure_connection():
+                return False
+
+            try:
+                with self.connection.cursor() as cursor:
+                    # 如果 items_stored 为 None，则不更新该字段，保留 Pipeline 累积的值
+                    if items_stored is None:
+                        cursor.execute("""
+                            UPDATE spider_run_logs
+                            SET end_time = NOW(),
+                                status = %s,
+                                duration_seconds = TIMESTAMPDIFF(SECOND, start_time, NOW()),
+                                items_crawled = %s,
+                                error_count = %s,
+                                warning_count = %s,
+                                timeout_count = %s,
+                                close_reason = %s
+                            WHERE id = %s
+                        """, (status, items_crawled, error_count, warning_count,
+                              timeout_count, close_reason, run_id))
+                    else:
+                        cursor.execute("""
+                            UPDATE spider_run_logs
+                            SET end_time = NOW(),
+                                status = %s,
+                                duration_seconds = TIMESTAMPDIFF(SECOND, start_time, NOW()),
+                                items_crawled = %s,
+                                items_stored = %s,
+                                error_count = %s,
+                                warning_count = %s,
+                                timeout_count = %s,
+                                close_reason = %s
+                            WHERE id = %s
+                        """, (status, items_crawled, items_stored, error_count, warning_count,
+                              timeout_count, close_reason, run_id))
+
+                    self.connection.commit()
+
+                    # 更新每日统计
+                    self._update_daily_stats(run_id)
+
+                    logger.info(f"[MonitorDB] 运行记录{run_id}结束，状态: {status}")
+                    return True
+
+            except Exception as e:
+                logger.error(f"[MonitorDB] 记录运行结束失败: {e}")
+                return False
     
     def _update_daily_stats(self, run_id: int):
         """更新每日统计汇总"""
@@ -348,29 +364,29 @@ class SpiderMonitorDB:
             error_message: 错误信息
             spider_run_id: 关联的运行记录ID（可选）
         """
-        if not self._ensure_connection():
-            return False
-        
         # 如果没有传入run_id，尝试使用当前run_id
         if spider_run_id is None:
             spider_run_id = self.current_run_id
-        
-        try:
-            with self.connection.cursor() as cursor:
-                cursor.execute("""
-                    INSERT INTO spider_timeout_logs 
-                    (spider_run_id, spider_name, url, timeout_seconds, retry_count, 
-                     error_message, occurred_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, NOW())
-                """, (spider_run_id, spider_name, url, timeout_seconds, 
-                      retry_count, error_message))
-                
-                self.connection.commit()
-                return True
-                
-        except Exception as e:
-            logger.error(f"[MonitorDB] 记录超时日志失败: {e}")
-            return False
+
+        with self._lock:
+            if not self._ensure_connection():
+                return False
+            try:
+                with self.connection.cursor() as cursor:
+                    cursor.execute("""
+                        INSERT INTO spider_timeout_logs
+                        (spider_run_id, spider_name, url, timeout_seconds, retry_count,
+                         error_message, occurred_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                    """, (spider_run_id, spider_name, url, timeout_seconds,
+                          retry_count, error_message))
+
+                    self.connection.commit()
+                    return True
+
+            except Exception as e:
+                logger.error(f"[MonitorDB] 记录超时日志失败: {e}")
+                return False
 
     def log_interface_warning(self, spider_name: str, url: str, warning_type: str,
                              response_status: int = None, item_count: int = 0,
@@ -387,29 +403,30 @@ class SpiderMonitorDB:
             error_message: 错误信息
             spider_run_id: 关联的运行记录ID（可选）
         """
-        if not self._ensure_connection():
-            return False
-
         if spider_run_id is None:
             spider_run_id = self.current_run_id
 
-        try:
-            with self.connection.cursor() as cursor:
-                cursor.execute("""
-                    INSERT INTO spider_timeout_logs
-                    (spider_run_id, spider_name, url, warning_type, response_status,
-                     error_message, occurred_at, resolved)
-                    VALUES (%s, %s, %s, %s, %s, %s, NOW(), FALSE)
-                """, (spider_run_id, spider_name, url, warning_type,
-                      response_status or 0, f"item_count:{item_count} {error_message or ''}"))
+        with self._lock:
+            if not self._ensure_connection():
+                return False
 
-                self.connection.commit()
-                logger.info(f"[MonitorDB] 接口警告已记录: {warning_type} - {url}")
-                return True
+            try:
+                with self.connection.cursor() as cursor:
+                    cursor.execute("""
+                        INSERT INTO spider_timeout_logs
+                        (spider_run_id, spider_name, url, warning_type, response_status,
+                         error_message, occurred_at, resolved)
+                        VALUES (%s, %s, %s, %s, %s, %s, NOW(), FALSE)
+                    """, (spider_run_id, spider_name, url, warning_type,
+                          response_status or 0, f"item_count:{item_count} {error_message or ''}"))
 
-        except Exception as e:
-            logger.error(f"[MonitorDB] 记录接口警告失败: {e}")
-            return False
+                    self.connection.commit()
+                    logger.info(f"[MonitorDB] 接口警告已记录: {warning_type} - {url}")
+                    return True
+
+            except Exception as e:
+                logger.error(f"[MonitorDB] 记录接口警告失败: {e}")
+                return False
 
     def get_recent_interface_warnings(self, spider_name: str = None, days: int = 7) -> List[Dict]:
         """
@@ -422,64 +439,77 @@ class SpiderMonitorDB:
         Returns:
             警告列表
         """
-        if not self._ensure_connection():
-            return []
+        with self._lock:
+            if not self._ensure_connection():
+                return []
 
-        try:
-            with self.connection.cursor() as cursor:
-                sql = """
-                    SELECT * FROM spider_timeout_logs
-                    WHERE occurred_at >= DATE_SUB(NOW(), INTERVAL %s DAY)
-                    AND warning_type IN ('no_data', 'json_error', 'http_error')
-                """
-                params = [days]
+            try:
+                with self.connection.cursor() as cursor:
+                    sql = """
+                        SELECT * FROM spider_timeout_logs
+                        WHERE occurred_at >= DATE_SUB(NOW(), INTERVAL %s DAY)
+                        AND warning_type IN ('no_data', 'json_error', 'http_error')
+                    """
+                    params = [days]
 
-                if spider_name:
-                    sql += " AND spider_name = %s"
-                    params.append(spider_name)
+                    if spider_name:
+                        sql += " AND spider_name = %s"
+                        params.append(spider_name)
 
-                sql += " ORDER BY occurred_at DESC LIMIT 100"
+                    sql += " ORDER BY occurred_at DESC LIMIT 100"
 
-                cursor.execute(sql, params)
-                return cursor.fetchall()
+                    cursor.execute(sql, params)
+                    return cursor.fetchall()
 
-        except Exception as e:
-            logger.error(f"[MonitorDB] 查询接口警告失败: {e}")
-            return []
+            except Exception as e:
+                logger.error(f"[MonitorDB] 查询接口警告失败: {e}")
+                return []
 
     def increment_items_stored(self, run_id: int, count: int = 1):
         """
-        增加入库数量（用于pipeline中每插入一条就更新）
-        
+        增加入库数量（用于pipeline中每成功插入一条就更新）
+
+        使用单条原子 UPDATE `items_stored = items_stored + count`，
+        即使多条 item 并发累加同一运行记录，也不会因读改写丢失更新。
+
         Args:
             run_id: 运行记录ID
-            count: 增加数量
+            count: 增加数量（只允许非负整数）
         """
-        if not run_id or not self._ensure_connection():
+        if not run_id:
             return False
-        
         try:
-            with self.connection.cursor() as cursor:
-                cursor.execute("""
-                    UPDATE spider_run_logs 
-                    SET items_stored = items_stored + %s
-                    WHERE id = %s
-                """, (count, run_id))
-                
-                self.connection.commit()
-                return True
-                
-        except Exception as e:
-            logger.error(f"[MonitorDB] 更新入库数量失败: {e}")
+            count = int(count)
+        except (TypeError, ValueError):
+            logger.warning(f"[MonitorDB] 非法入库计数增量: {count!r}")
             return False
+        if count < 0:
+            logger.warning(f"[MonitorDB] 入库计数增量不能为负数: {count}")
+            return False
+
+        # 实例内部串行化：同一连接上的游标操作不可跨线程并发使用
+        with self._lock:
+            if not self._ensure_connection():
+                return False
+
+            try:
+                with self.connection.cursor() as cursor:
+                    cursor.execute("""
+                        UPDATE spider_run_logs
+                        SET items_stored = COALESCE(items_stored, 0) + %s
+                        WHERE id = %s
+                    """, (count, run_id))
+
+                    self.connection.commit()
+                    return True
+
+            except Exception as e:
+                logger.error(f"[MonitorDB] 更新入库数量失败: {e}")
+                return False
     
     def get_current_run_id(self) -> Optional[int]:
         """获取当前运行记录ID"""
         return self.current_run_id
-
-
-# 全局监控实例缓存（按爬虫名缓存，避免单例模式导致的并发问题）
-_monitor_instances: Dict[str, SpiderMonitorDB] = {}
 
 
 def get_monitor(db_config: Optional[Dict[str, Any]] = None, spider_name: str = None) -> SpiderMonitorDB:
@@ -499,20 +529,14 @@ def get_monitor(db_config: Optional[Dict[str, Any]] = None, spider_name: str = N
         monitor = get_monitor()
         run_id = monitor.start_run('jining_get')
     """
-    global _monitor_instances
+    key = spider_name or 'default'
 
-    # 如果指定了spider_name，返回独立实例
-    if spider_name:
-        if spider_name not in _monitor_instances:
-            _monitor_instances[spider_name] = SpiderMonitorDB(db_config)
-            logger.info(f"[MonitorDB] 创建新监控实例: {spider_name}")
-        return _monitor_instances[spider_name]
-
-    # 向后兼容：未指定spider_name时，返回默认实例
-    if 'default' not in _monitor_instances:
-        _monitor_instances['default'] = SpiderMonitorDB(db_config)
-        logger.info("[MonitorDB] 创建默认监控实例")
-    return _monitor_instances['default']
+    # 加锁创建实例，避免并发首次调用时创建出多个实例（各自的连接互相覆盖）
+    with _monitor_instances_lock:
+        if key not in _monitor_instances:
+            _monitor_instances[key] = SpiderMonitorDB(db_config)
+            logger.info(f"[MonitorDB] 创建新监控实例: {key}")
+        return _monitor_instances[key]
 
 
 def cleanup_monitor(spider_name: str) -> bool:
@@ -527,18 +551,19 @@ def cleanup_monitor(spider_name: str) -> bool:
     """
     global _monitor_instances
 
-    if spider_name in _monitor_instances:
-        try:
-            _monitor_instances[spider_name].close()
-            del _monitor_instances[spider_name]
-            logger.info(f"[MonitorDB] 已清理监控实例: {spider_name}")
-            return True
-        except Exception as e:
-            logger.error(f"[MonitorDB] 清理监控实例失败 {spider_name}: {e}")
+    with _monitor_instances_lock:
+        if spider_name in _monitor_instances:
+            try:
+                _monitor_instances[spider_name].close()
+                del _monitor_instances[spider_name]
+                logger.info(f"[MonitorDB] 已清理监控实例: {spider_name}")
+                return True
+            except Exception as e:
+                logger.error(f"[MonitorDB] 清理监控实例失败 {spider_name}: {e}")
+                return False
+        else:
+            logger.warning(f"[MonitorDB] 监控实例不存在: {spider_name}")
             return False
-    else:
-        logger.warning(f"[MonitorDB] 监控实例不存在: {spider_name}")
-        return False
 
 
 def reset_monitor(spider_name: str = None):
@@ -550,19 +575,20 @@ def reset_monitor(spider_name: str = None):
     """
     global _monitor_instances
 
-    if spider_name:
-        if spider_name in _monitor_instances:
-            _monitor_instances[spider_name].close()
-            del _monitor_instances[spider_name]
-            logger.info(f"[MonitorDB] 已重置监控实例: {spider_name}")
+    with _monitor_instances_lock:
+        if spider_name:
+            if spider_name in _monitor_instances:
+                _monitor_instances[spider_name].close()
+                del _monitor_instances[spider_name]
+                logger.info(f"[MonitorDB] 已重置监控实例: {spider_name}")
+            else:
+                logger.warning(f"[MonitorDB] 监控实例不存在: {spider_name}")
         else:
-            logger.warning(f"[MonitorDB] 监控实例不存在: {spider_name}")
-    else:
-        count = len(_monitor_instances)
-        for monitor in _monitor_instances.values():
-            monitor.close()
-        _monitor_instances.clear()
-        logger.info(f"[MonitorDB] 已重置所有监控实例 ({count} 个)")
+            count = len(_monitor_instances)
+            for monitor in _monitor_instances.values():
+                monitor.close()
+            _monitor_instances.clear()
+            logger.info(f"[MonitorDB] 已重置所有监控实例 ({count} 个)")
 
 
 def get_monitor_instances() -> Dict[str, SpiderMonitorDB]:
@@ -572,7 +598,8 @@ def get_monitor_instances() -> Dict[str, SpiderMonitorDB]:
     Returns:
         Dict[str, SpiderMonitorDB]: 实例字典（爬虫名 -> 实例）
     """
-    return _monitor_instances
+    with _monitor_instances_lock:
+        return dict(_monitor_instances)
 
 
 def get_monitor_stats() -> Dict[str, int]:

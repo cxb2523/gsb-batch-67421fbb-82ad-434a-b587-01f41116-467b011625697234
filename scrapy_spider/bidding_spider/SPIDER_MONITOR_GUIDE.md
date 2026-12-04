@@ -139,7 +139,8 @@ def closed(self, reason):
                 run_id=self.monitor_run_id,
                 status=status,
                 items_crawled=self.items_crawled,
-                items_stored=0,  # Pipeline会自动更新
+                # 不要传 items_stored：该字段由 Pipeline 每插入一条原子累加，
+                # 传 0 会在结束时把累计值覆盖掉（异常结束时也会丢失已入库行数）
                 error_count=self.timeout_errors + self.dns_errors,
                 warning_count=self.slow_requests,
                 timeout_count=self.timeout_errors,
@@ -233,7 +234,7 @@ class YourSpider(scrapy.Spider):
                     run_id=self.monitor_run_id,
                     status=status,
                     items_crawled=self.items_crawled,
-                    items_stored=0,
+                    # items_stored 不传，保留 Pipeline 原子累加的实际入库数
                     error_count=self.timeout_errors,
                     warning_count=0,
                     timeout_count=self.timeout_errors,

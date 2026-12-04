@@ -236,6 +236,12 @@ curl "http://localhost:5000/api/data?keyword=学校&page=1&page_size=10"
 ```bash
 # 运行自动化测试
 python test_all.py
+
+# Pipeline 去重表路由 + 监控入库计数集成测试（需要本地 MariaDB/MySQL）
+# 会连接 DB_TEST_* / DB_* 指向的库，并清空 bidding_info、jiangsu_bidding_info、
+# zhejiang_bidding_info 与 spider_run_logs，请勿指向生产库
+DB_TEST_HOST=127.0.0.1 DB_TEST_USER=bidding_user DB_TEST_PASSWORD=*** \
+python -m unittest discover -s tests -p "test_pipeline*.py" -v
 ```
 
 ---

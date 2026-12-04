@@ -24,7 +24,9 @@ CREATE TABLE IF NOT EXISTS bidding_info (
     PRIMARY KEY (id),
     UNIQUE KEY idx_unique_project (project_name(200), publish_date, project_source(50)),
     INDEX idx_publish_date (publish_date),
-    INDEX idx_project_source (project_source)
+    INDEX idx_project_source (project_source),
+    -- 去重键加载按当日 + 域名收窄，组合索引避免全表扫描
+    INDEX idx_publish_date_url (publish_date, detail_url(100))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 
@@ -210,7 +212,8 @@ CREATE TABLE IF NOT EXISTS jiangsu_bidding_info (
     PRIMARY KEY (id),
     UNIQUE KEY idx_unique_project (project_name(200), publish_date, project_source(50)),
     INDEX idx_publish_date (publish_date),
-    INDEX idx_project_source (project_source)
+    INDEX idx_project_source (project_source),
+    INDEX idx_publish_date_url (publish_date, detail_url(100))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='江苏省招标信息表';
 
 -- 5. 浙江省招标信息表（独立于山东省数据）
@@ -228,5 +231,6 @@ CREATE TABLE IF NOT EXISTS zhejiang_bidding_info (
     PRIMARY KEY (id),
     UNIQUE KEY idx_unique_project (project_name(200), publish_date, project_source(50)),
     INDEX idx_publish_date (publish_date),
-    INDEX idx_project_source (project_source)
+    INDEX idx_project_source (project_source),
+    INDEX idx_publish_date_url (publish_date, detail_url(100))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='浙江省招标信息表';
