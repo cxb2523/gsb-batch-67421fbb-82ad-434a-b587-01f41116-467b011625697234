@@ -26,9 +26,9 @@ All JSON responses use an object envelope. Errors use `{error: string}`. There i
 - `GET /api/integrations`: `{integrations}`; local connection preferences only, no external dispatch.
 - `POST /api/integrations`: `{name,type,url?}` -> `{integration}`; `url` must pass the public-URL check and is stored only.
 - `DELETE /api/integrations/:id`.
-- `PATCH /api/settings`: any of `{name,retainDays,maxStorageMB}` -> `{workspace}`. Values are validated before anything is written; an empty body is a 400. After each run finishes, finished runs older than `retainDays` are deleted, then the oldest finished runs while the database exceeds `maxStorageMB`; queued, running and still-held runs are never deleted.
+- `PATCH /api/settings`: any of `{name,retainDays,maxStorageMB}` -> `{workspace}`. Values are validated before anything is written; an empty body is a 400. The new limits are applied at once, so deletion by age and database size runs before the response; queued, running and still-held runs are never deleted.
 
-Run states: `QUEUED,RUNNING,SUCCEEDED,FAILED,ABORTED`. Terminal status is stable after cancellation. Partial failed-page outcomes retain their source-bound error rather than becoming successful fabricated results. Retention and resource limits are enforced by backend: the workspace keeps its newest 200 runs, and a run still held by a worker or the queue is never pruned, even after it is marked `ABORTED`.
+Run states: `QUEUED,RUNNING,SUCCEEDED,FAILED,ABORTED`. Terminal status is stable after cancellation. Partial failed-page outcomes retain their source-bound error rather than becoming successful fabricated results. Retention and resource limits are enforced by backend: the workspace keeps its newest 200 runs; when a new run would exceed that count, the oldest finished runs are deleted first, and if only queued, running or still-held runs remain the new run is refused with `429` before anything is stored. A run still held by a worker or the queue is never pruned, even after it is marked `ABORTED`.
 
 ## Actor inputs
 

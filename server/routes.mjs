@@ -33,7 +33,15 @@ export function createServer({
     remove,
     capacity,
   } = store;
-  const { enqueue, abortRun, actorFor, validInput, held } = engine;
+  const {
+    enqueue,
+    abortRun,
+    deleteRun,
+    applyRetention,
+    actorFor,
+    validInput,
+    held,
+  } = engine;
   async function body(req) {
     if (
       !(req.headers["content-type"] || "")
@@ -147,6 +155,9 @@ export function createServer({
         if (!updates.length) reject(400, "No setting to change");
         for (const [column, value] of updates)
           db.prepare(`UPDATE workspace SET ${column}=? WHERE id=1`).run(value);
+        // Apply the new limits at once, so the storage and run views never
+        // disagree with the settings the next request already sees.
+        applyRetention();
         json(res, { workspace: getWorkspace() });
         return;
       }
@@ -180,7 +191,7 @@ export function createServer({
         if (!runMatch[2] && method === "DELETE") {
           if (held(run.id) || ["QUEUED", "RUNNING"].includes(run.status))
             reject(409, "This run is still active; abort it first");
-          remove(run.id, "run");
+          deleteRun(run.id);
           res.writeHead(204).end();
           return;
         }

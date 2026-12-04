@@ -1435,3 +1435,289 @@ test("retention prunes finished runs by age and by database size, never active o
     await rm(dataDirectory, { recursive: true, force: true });
   }
 });
+// Every run row still in the file, oldest created first. List views can hide
+// rows behind the retention count, so this reads what the database really holds.
+function storedRunIds(dataDirectory) {
+  const db = new DatabaseSync(path.join(dataDirectory, "leeds.sqlite"));
+  try {
+    return db
+      .prepare(
+        "SELECT id FROM resources WHERE kind='run' ORDER BY json_extract(data,'$.createdAt') ASC, rowid ASC",
+      )
+      .all()
+      .map((r) => r.id);
+  } finally {
+    db.close();
+  }
+}
+// Reads page accounting from a second connection, as a fresh reader would.
+function pageUsage(dataDirectory) {
+  const db = new DatabaseSync(path.join(dataDirectory, "leeds.sqlite"));
+  try {
+    const pragma = (name) =>
+      Object.values(db.prepare(`PRAGMA ${name}`).get())[0];
+    return {
+      free: pragma("freelist_count"),
+      used:
+        (pragma("page_count") - pragma("freelist_count")) * pragma("page_size"),
+    };
+  } finally {
+    db.close();
+  }
+}
+test("retention keeps an active or still-held aborted run while making room", async () => {
+  let slow = false;
+  let release;
+  const held = new Promise((r) => (release = r));
+  const { app, dataDirectory, base } = await start({
+    maxRuns: 3,
+    fetchPage: async (url) => {
+      if (slow) await held;
+      return fixturePage(url);
+    },
+  });
+  const request = client(base);
+  try {
+    const input = { urls: ["https://example.com"], maxPages: 1 };
+    // Fill the retention limit with finished runs.
+    for (let i = 0; i < 3; i++)
+      await finished(request, "website-content", input);
+    const seeded = storedRunIds(dataDirectory);
+    assert.equal(seeded.length, 3);
+    // Two workers take the oldest finished rows as their room and stay active.
+    slow = true;
+    const running = (
+      await request("/runs", {
+        method: "POST",
+        body: { actorId: "website-content", input },
+      })
+    ).data.run;
+    await until(request, running.id, false);
+    const aborted = (
+      await request("/runs", {
+        method: "POST",
+        body: { actorId: "website-content", input },
+      })
+    ).data.run;
+    await until(request, aborted.id, false);
+    await request("/runs/" + aborted.id + "/abort", {
+      method: "POST",
+      body: {},
+    });
+    assert.equal(
+      (await request("/runs/" + aborted.id)).data.run.status,
+      "ABORTED",
+    );
+    // Only the last finished seed is deletable; the next admission takes it.
+    assert.equal(
+      (
+        await request("/runs", {
+          method: "POST",
+          body: { actorId: "website-content", input },
+        })
+      ).status,
+      201,
+    );
+    // Nothing finished is left; the active runs must not be removed to make room.
+    const refused = await request("/runs", {
+      method: "POST",
+      body: { actorId: "website-content", input },
+    });
+    assert.equal(refused.status, 429);
+    for (const id of [running.id, aborted.id]) {
+      assert.equal((await request("/runs/" + id)).status, 200, id);
+      assert.equal(storedRunIds(dataDirectory).includes(id), true, id);
+    }
+    const listed = (await request("/runs")).data.runs.map((r) => r.id);
+    assert.ok(
+      listed.includes(running.id) && listed.includes(aborted.id),
+      listed.join(),
+    );
+    // Cleanup walked creation time: only the oldest finished seed rows went.
+    const stored = storedRunIds(dataDirectory);
+    assert.ok(!stored.includes(seeded[0]) && !stored.includes(seeded[1]));
+    assert.equal(stored.length, 3, stored.join());
+  } finally {
+    release();
+    await app.close();
+    await rm(dataDirectory, { recursive: true, force: true });
+  }
+});
+test("after cleanup /api/storage datasets and usedBytes match /api/runs", async () => {
+  const { app: first, dataDirectory } = await start();
+  let app = first;
+  let request;
+  try {
+    await app.close();
+    const day = 86400000;
+    const big = (id, ageDays) => ({
+      id,
+      createdAt: new Date(Date.now() - ageDays * day).toISOString(),
+      resultCount: 1,
+      results: [{ pad: "x".repeat(400 * 1024) }],
+    });
+    seedRuns(dataDirectory, [
+      big("big-old", 5),
+      big("big-mid", 4),
+      big("big-new", 3),
+    ]);
+    app = createApplication({
+      dataDirectory,
+      port: 0,
+      fetchPage: fixturePage,
+      timing,
+    });
+    request = client(`http://127.0.0.1:${(await app.listen()).port}/api`);
+    // Lowering the size limit must apply at once, not only after the next run.
+    await request("/settings", {
+      method: "PATCH",
+      body: { retainDays: null, maxStorageMB: 1 },
+    });
+    const storage = (await request("/storage")).data;
+    const listed = (await request("/runs")).data.runs.map((r) => r.id);
+    const datasets = storage.datasets.map((r) => r.id);
+    assert.deepEqual(
+      datasets,
+      listed,
+      "datasets are the same rows as the list",
+    );
+    // Oldest created first: big-old goes before any newer row.
+    assert.ok(!listed.includes("big-old"), listed.join());
+    assert.ok(
+      listed.includes("big-mid") && listed.includes("big-new"),
+      listed.join(),
+    );
+    assert.ok(
+      storage.database.usedBytes <= 1024 * 1024,
+      String(storage.database.usedBytes),
+    );
+    // The number reported is the live page count, computed from the rows that
+    // remain rather than a stale total from before the deletion.
+    assert.equal(storage.database.usedBytes, pageUsage(dataDirectory).used);
+    // Deleted rows are gone from the list, the dataset view and the detail route.
+    assert.equal(
+      storedRunIds(dataDirectory).length,
+      listed.length,
+      "no hidden rows remain",
+    );
+    assert.equal((await request("/runs/big-old")).status, 404);
+    for (const id of listed)
+      assert.equal((await request("/runs/" + id)).status, 200, id);
+  } finally {
+    await app.close();
+    await rm(dataDirectory, { recursive: true, force: true });
+  }
+});
+test("a full retention limit with nothing finished refuses a new run with 429 before writing", async () => {
+  let release;
+  const held = new Promise((r) => (release = r));
+  const { app, dataDirectory, base } = await start({
+    maxRuns: 2,
+    fetchPage: async (url) => {
+      await held;
+      return fixturePage(url);
+    },
+  });
+  const request = client(base);
+  try {
+    const input = { urls: ["https://example.com"], maxPages: 1 };
+    // Both slots are RUNNING with nothing finished, so the limit is full.
+    const first = (
+      await request("/runs", {
+        method: "POST",
+        body: { actorId: "website-content", input },
+      })
+    ).data.run;
+    await until(request, first.id, false);
+    const second = (
+      await request("/runs", {
+        method: "POST",
+        body: { actorId: "website-content", input },
+      })
+    ).data.run;
+    await until(request, second.id, false);
+    const before = storedRunIds(dataDirectory);
+    const refused = await request("/runs", {
+      method: "POST",
+      body: { actorId: "website-content", input },
+    });
+    assert.equal(refused.status, 429);
+    assert.match(refused.data.error, /retention capacity/i);
+    // Refused before storing: no extra row and no extra list entry.
+    assert.deepEqual(storedRunIds(dataDirectory), before);
+    const listed = (await request("/runs")).data.runs.map((r) => r.id);
+    assert.deepEqual(listed, [second.id, first.id]);
+    // The refusal is capacity, not an unsupported queue: the queue is not full.
+    assert.ok(!refused.data.error.includes("queue is full"));
+  } finally {
+    release();
+    await app.close();
+    await rm(dataDirectory, { recursive: true, force: true });
+  }
+});
+test("VACUUM waits until no run is active and never while a worker is held", async () => {
+  let slow = false;
+  let release;
+  const held = new Promise((r) => (release = r));
+  const { app, dataDirectory, base } = await start({
+    maxRuns: 24,
+    fetchPage: async (url) => {
+      if (slow) await held;
+      return fixturePage(url);
+    },
+  });
+  const request = client(base);
+  try {
+    // Large finished seeds fill the limit; two active runs keep them deletable
+    // only through the count limit, so admission deletes a seed each time.
+    const day = 86400000;
+    seedRuns(
+      dataDirectory,
+      Array.from({ length: 24 }, (_, i) => ({
+        id: "seed-" + i,
+        createdAt: new Date(Date.now() - (30 - i) * day).toISOString(),
+        results: [{ pad: "x".repeat(80 * 1024) }],
+      })),
+    );
+    slow = true;
+    const input = { urls: ["https://example.com"], maxPages: 1 };
+    let admitted = 0;
+    for (let i = 0; i < 24; i++) {
+      const result = await request("/runs", {
+        method: "POST",
+        body: { actorId: "website-content", input },
+      });
+      if (result.status !== 201) break;
+      admitted++;
+    }
+    // Two workers plus a queue of runs: at least 20 finished rows went.
+    assert.ok(admitted >= 20, String(admitted));
+    assert.ok(
+      pageUsage(dataDirectory).free > 0,
+      "deleted pages were not reclaimed while runs were active",
+    );
+    release();
+    // Once every queued and running run stops, the deferred VACUUM runs.
+    for (let i = 0; i < 200; i++) {
+      const runs = (await request("/runs")).data.runs;
+      if (!runs.some((r) => ["QUEUED", "RUNNING"].includes(r.status))) break;
+      await delay(20);
+    }
+    for (let i = 0; i < 100; i++) {
+      if (pageUsage(dataDirectory).free === 0) break;
+      await delay(20);
+    }
+    assert.equal(
+      pageUsage(dataDirectory).free,
+      0,
+      "VACUUM reclaimed the pages only after runs stopped",
+    );
+    // Vacuuming did not change which rows exist.
+    const listed = (await request("/runs")).data.runs.map((r) => r.id);
+    assert.equal(storedRunIds(dataDirectory).length, listed.length);
+  } finally {
+    release();
+    await app.close();
+    await rm(dataDirectory, { recursive: true, force: true });
+  }
+});

@@ -31,7 +31,16 @@ export function createRunEngine({
   timing,
   maxRuns,
 }) {
-  const { db, find, save, runSummaries, getWorkspace, usedBytes } = store;
+  const {
+    db,
+    find,
+    save,
+    runSummariesByAge,
+    countResources,
+    deleteRunRow,
+    getWorkspace,
+    usedBytes,
+  } = store;
   for (const row of db
     .prepare(
       "SELECT data FROM resources WHERE kind='run' AND json_extract(data,'$.status') IN ('QUEUED','RUNNING')",
@@ -68,47 +77,67 @@ export function createRunEngine({
       throw e;
     }
   };
-  function prune() {
-    const runs = runSummaries();
-    const excess = Math.max(0, runs.length - maxRuns + 1);
-    // An aborted run is persisted as ABORTED before its worker finishes, so
-    // retention follows worker ownership rather than the stored status alone.
-    const held = new Set([...active.keys(), ...queue]);
-    const removable = runs
-      .toReversed()
-      .filter(
-        (r) => !held.has(r.id) && !["RUNNING", "QUEUED"].includes(r.status),
-      );
-    if (removable.length < excess)
-      reject(429, "Run retention capacity reached");
-    for (const r of removable.slice(0, excess))
-      db.prepare("DELETE FROM resources WHERE id=? AND kind='run'").run(r.id);
-  }
+  // Ownership is read from the live worker and queue, not from the stored
+  // status: an aborted run is persisted as ABORTED before its worker stops, and
+  // it must survive retention until that worker has saved it one last time.
+  const isHeld = (id) => active.has(id) || queue.includes(id);
   let deletedSinceVacuum = 0;
-  // Age and size retention, applied after each run finishes: the oldest
-  // finished runs that no worker or queue holds are deleted until both limits
-  // hold. VACUUM returns the space to disk now and then, not after every run.
+  // VACUUM rewrites the whole file. It never runs while a worker or a queued run
+  // is pending; the count is kept and the next quiet cleanup reclaims the pages.
+  function vacuumIfDue() {
+    if (deletedSinceVacuum < 20) return;
+    if (active.size || queue.length) return;
+    try {
+      db.exec("VACUUM");
+      deletedSinceVacuum = 0;
+    } catch (e) {
+      // A read handle can still make VACUUM fail; keep the count and let the
+      // next quiet cleanup retry rather than failing the run that triggered it.
+      console.error("VACUUM failed:", e);
+    }
+  }
+  // The one bulk-delete path for run rows: count retention and age/size cleanup
+  // both reach the database through it, oldest created run first, and neither may
+  // touch a run that a worker or the queue holds. Explicit deletion from the API
+  // uses the same `deleteRunRow` statement, so a row only disappears one way.
+  // `shouldStop` is asked before each candidate; returning true ends the walk
+  // because the day/size limit already holds. Returns rows deleted.
+  function deleteFinishedRuns(shouldStop = () => false) {
+    let deleted = 0;
+    for (const r of runSummariesByAge()) {
+      if (isHeld(r.id) || ["RUNNING", "QUEUED"].includes(r.status)) continue;
+      if (shouldStop(deleted, r)) break;
+      if (deleteRunRow(r.id)) {
+        deleted++;
+        deletedSinceVacuum++;
+      }
+    }
+    if (deleted) vacuumIfDue();
+    return deleted;
+  }
+  // Count retention, checked before a new run is stored: make room by deleting
+  // exactly the oldest finished runs. If only held or active runs remain, the
+  // new run is refused with 429 before anything is written.
+  function makeRoomForRun() {
+    const excess = countResources("run") - (maxRuns - 1);
+    if (excess > 0) deleteFinishedRuns((deleted) => deleted >= excess);
+    if (countResources("run") > maxRuns - 1)
+      reject(429, "Run retention capacity reached");
+  }
+  // Age and size retention, applied after each run finishes. Deletion walks
+  // creation time, oldest first, and stops as soon as every expiry and the size
+  // cap hold.
   function pruneStorage() {
     const { retainDays, maxStorageMB } = getWorkspace();
     const cutoff = retainDays ? Date.now() - retainDays * 86400000 : -Infinity;
-    const held = new Set([...active.keys(), ...queue]);
-    const remove = db.prepare(
-      "DELETE FROM resources WHERE id=? AND kind='run'",
+    const expired = (createdAt) => {
+      const created = Date.parse(createdAt);
+      return retainDays ? Number.isNaN(created) || created < cutoff : false;
+    };
+    const limit = maxStorageMB * 1024 * 1024;
+    deleteFinishedRuns(
+      (_deleted, r) => !expired(r.createdAt) && usedBytes() <= limit,
     );
-    for (const r of runSummaries(-1).toReversed()) {
-      if (held.has(r.id) || ["RUNNING", "QUEUED"].includes(r.status)) continue;
-      if (
-        Date.parse(r.createdAt) >= cutoff &&
-        usedBytes() <= maxStorageMB * 1024 * 1024
-      )
-        break;
-      remove.run(r.id);
-      deletedSinceVacuum++;
-    }
-    if (deletedSinceVacuum >= 20) {
-      db.exec("VACUUM");
-      deletedSinceVacuum = 0;
-    }
   }
   function enqueue(actorId, input) {
     const actor = actorFor(actorId);
@@ -116,7 +145,9 @@ export function createRunEngine({
     if (closing) reject(503, "Server is shutting down");
     if (queue.length >= MAX_QUEUE)
       reject(429, `Run queue is full (${MAX_QUEUE} pending runs maximum)`);
-    prune();
+    // Make room before storing anything: a run that cannot be retained is refused
+    // instead of being written and then deleted or left over the limit.
+    makeRoomForRun();
     const run = {
       id: randomUUID(),
       actorId,
@@ -148,6 +179,9 @@ export function createRunEngine({
         .finally(() => {
           active.delete(id);
           pump();
+          // The finishing worker releases its run last, so this is the point
+          // where a VACUUM that cleanup deferred may safely run.
+          vacuumIfDue();
         });
     }
   }
@@ -465,6 +499,9 @@ export function createRunEngine({
       } catch (e) {
         console.error("Storage retention failed:", e);
       }
+      // The worker is still in `active` here, so this only arms a deferred
+      // VACUUM; pump() reclaims it once the last worker has stopped.
+      vacuumIfDue();
     }
   }
   function abortRun(id, reason = "Abort requested") {
@@ -481,14 +518,35 @@ export function createRunEngine({
     }
     return run;
   }
+  // Explicit deletion shares the retention statement: the caller has already
+  // checked that the run is finished and that no worker holds it, and this keeps
+  // the deletion count and the deferred VACUUM in sync with the cleanup path.
+  function deleteRun(id) {
+    const removed = deleteRunRow(id);
+    if (removed) {
+      deletedSinceVacuum++;
+      vacuumIfDue();
+    }
+    return removed;
+  }
   return {
     enqueue,
     abortRun,
+    deleteRun,
     actorFor,
     validInput,
+    // Applies age/size retention now (for example after a settings change);
+    // active and held runs are still skipped.
+    applyRetention: () => {
+      try {
+        pruneStorage();
+      } catch (e) {
+        console.error("Storage retention failed:", e);
+      }
+    },
     // True while a worker or the queue owns the run, even after an abort was
     // stored: the worker still saves it once more when it stops.
-    held: (id) => active.has(id) || queue.includes(id),
+    held: isHeld,
     // Refuses new runs and aborts every queued and running one.
     stop() {
       closing = true;

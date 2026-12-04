@@ -46,10 +46,7 @@ export function openStore(dataDirectory, maxRuns) {
       .all(kind)
       .map((v) => JSON.parse(v.data));
   // List views select only metadata inside SQLite; complete datasets stay on detail/export.
-  const runSummaries = (limit = maxRuns) =>
-    db
-      .prepare(
-        `
+  const RUN_SUMMARY_FIELDS = `
     SELECT id,
       json_extract(data,'$.actorId') AS actorId,
       json_extract(data,'$.actorName') AS actorName,
@@ -59,10 +56,18 @@ export function openStore(dataDirectory, maxRuns) {
       json_extract(data,'$.finishedAt') AS finishedAt,
       json_extract(data,'$.resultCount') AS resultCount,
       json_extract(data,'$.error') AS error
-    FROM resources WHERE kind='run' ORDER BY rowid DESC LIMIT ?
-  `,
+    FROM resources WHERE kind='run'`;
+  const runSummaries = (limit = maxRuns) =>
+    db.prepare(`${RUN_SUMMARY_FIELDS} ORDER BY rowid DESC LIMIT ?`).all(limit);
+  // Retention walks creation time, oldest first, so a row's age decides deletion
+  // even when rows were inserted in another order (imports, restarts, clock skew).
+  // The row id breaks ties so the order is total and stable.
+  const runSummariesByAge = () =>
+    db
+      .prepare(
+        `${RUN_SUMMARY_FIELDS} ORDER BY json_extract(data,'$.createdAt') ASC, rowid ASC`,
       )
-      .all(limit);
+      .all();
   const countResources = (kind) =>
     db.prepare("SELECT COUNT(*) AS n FROM resources WHERE kind=?").get(kind).n;
   const find = (id, kind) => {
@@ -78,9 +83,13 @@ export function openStore(dataDirectory, maxRuns) {
         "INSERT INTO resources(id,kind,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
       )
       .run(data.id, kind, JSON.stringify(data));
+  // The single statement every deletion uses, including retention and cleanup,
+  // so a row can only disappear through one path and its result is observable.
+  const deleteRow = db.prepare("DELETE FROM resources WHERE id=? AND kind=?");
+  const deleteRunRow = (id) => deleteRow.run(id, "run").changes;
   const remove = (id, kind) => {
     find(id, kind);
-    db.prepare("DELETE FROM resources WHERE id=? AND kind=?").run(id, kind);
+    deleteRow.run(id, kind);
   };
   const capacity = (kind) => {
     if (countResources(kind) >= MAX_RESOURCES)
@@ -93,10 +102,12 @@ export function openStore(dataDirectory, maxRuns) {
     fileBytes,
     list,
     runSummaries,
+    runSummariesByAge,
     countResources,
     find,
     save,
     remove,
+    deleteRunRow,
     capacity,
   };
 }
