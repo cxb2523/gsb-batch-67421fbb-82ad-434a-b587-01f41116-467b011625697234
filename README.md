@@ -401,9 +401,10 @@ Options can come before or after the URL.
 	The dupespotter keeps its digests in `DIR/dupes_db`, an LMDB database that
 	is opened without fsync (`sync=False`, `metasync=False`) for speed.  After a
 	hard crash of the machine (power loss, kernel panic; killing the process is
-	fine) that database may be corrupt, which would also stop `--resume` from continuing the crawl.  If
-	that happens, delete `DIR/dupes_db` and resume; the crawl then starts
-	deduplicating from scratch.
+	fine) that database may be corrupt.  On the next `--resume`, a corrupt
+	database is moved aside to `DIR/dupes_db.corrupt-YYYYMMDD-HHMMSS` and a new
+	empty database is created, so the crawl continues and starts deduplicating
+	from scratch; previously seen pages may be fetched again.
 
 *	`--concurrency=N`: Use `N` connections to fetch in parallel (default: 2).
 	Can be changed during the crawl by editing the `DIR/concurrency` file.
