@@ -48,7 +48,8 @@ describe('purgeByRetention extended to alerts', () => {
         download_mbps REAL, upload_mbps REAL,
         latency_unloaded_ms REAL, latency_loaded_ms REAL, buffer_bloat_ms REAL,
         status TEXT NOT NULL, error TEXT, server_locations TEXT,
-        user_location TEXT, user_ip TEXT
+        user_location TEXT, user_ip TEXT, jitter_ms REAL,
+        packet_loss_pct REAL, user_isp TEXT
       );
       CREATE TABLE alerts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -68,6 +69,78 @@ describe('purgeByRetention extended to alerts', () => {
     const rows = db.select().from(alerts).all();
     expect(rows).toHaveLength(1);
     expect(rows[0].event).toBe('resolved');
+  });
+
+  it('removes alerts whose measurement is purged, even if the alert is recent', () => {
+    const db = drizzle(sqlite, { schema });
+    const now = new Date();
+    const old = new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000);
+
+    const oldMeasurement = db.insert(measurementsTable).values({ timestamp: old, status: 'success' }).returning().get();
+    const freshMeasurement = db
+      .insert(measurementsTable)
+      .values({ timestamp: now, status: 'success' })
+      .returning()
+      .get();
+
+    // Recent alert tied to the soon-deleted measurement: must go with it.
+    db.insert(alerts)
+      .values({ kind: 'download_below', event: 'fired', timestamp: now, measurementId: oldMeasurement.id })
+      .run();
+    // Old alert tied to a measurement that survives: purged by its own time.
+    db.insert(alerts)
+      .values({ kind: 'download_below', event: 'resolved', timestamp: old, measurementId: freshMeasurement.id })
+      .run();
+    // Recent alerts that keep a live (or no) measurement reference: stay.
+    db.insert(alerts)
+      .values({ kind: 'download_below', event: 'fired', timestamp: now, measurementId: freshMeasurement.id })
+      .run();
+    db.insert(alerts).values({ kind: 'download_below', event: 'resolved', timestamp: now, measurementId: null }).run();
+
+    const removed = purgeByRetention(5, now);
+    expect(removed).toBe(1);
+
+    const rows = db.select().from(alerts).all();
+    expect(rows).toHaveLength(2);
+    expect(rows.map((r) => r.measurementId).sort()).toEqual([freshMeasurement.id, null]);
+
+    // No surviving alert may point at a measurement that no longer exists.
+    const dangling = sqlite
+      .prepare(
+        `SELECT count(*) AS n FROM alerts a
+         LEFT JOIN measurements m ON a.measurement_id = m.id
+         WHERE a.measurement_id IS NOT NULL AND m.id IS NULL`,
+      )
+      .get() as { n: number };
+    expect(dangling.n).toBe(0);
+  });
+
+  it('rolls back both tables when a purge step fails', () => {
+    const db = drizzle(sqlite, { schema });
+    const now = new Date();
+    const old = new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000);
+
+    db.insert(measurementsTable).values({ timestamp: old, status: 'success' }).run();
+    db.insert(measurementsTable).values({ timestamp: now, status: 'success' }).run();
+    db.insert(alerts).values({ kind: 'download_below', event: 'fired', timestamp: old }).run();
+
+    // Fail the measurement delete after alerts have already been deleted.
+    sqlite.exec(`
+      CREATE TRIGGER block_measurement_delete
+      BEFORE DELETE ON measurements
+      BEGIN
+        SELECT RAISE(ABORT, 'blocked');
+      END;
+    `);
+
+    expect(() => purgeByRetention(5, now)).toThrow();
+
+    sqlite.exec('DROP TRIGGER block_measurement_delete');
+
+    expect(db.select().from(measurementsTable).all()).toHaveLength(2);
+    const alertRows = db.select().from(alerts).all();
+    expect(alertRows).toHaveLength(1);
+    expect(alertRows[0].event).toBe('fired');
   });
 });
 
@@ -219,5 +292,114 @@ describe('listMeasurementsPaged', () => {
     });
     expect(r.totalCount).toBe(1);
     expect(r.rows[0].serverLocations).toEqual(['Paris']);
+  });
+
+  function insertTiedRows(count: number): void {
+    const db = drizzle(sqlite, { schema });
+    const base = Date.UTC(2026, 0, 2);
+    for (let i = 0; i < count; i++) {
+      db.insert(measurementsTable)
+        .values({
+          timestamp: new Date(base + i * 1000),
+          downloadMbps: 50,
+          uploadMbps: 10,
+          latencyLoadedMs: 30,
+          status: 'success' as const,
+          serverLocations: ['Paris'],
+        })
+        .run();
+    }
+  }
+
+  function collectAllPages(sortDir: 'asc' | 'desc', pageSize: number): number[] {
+    const ids: number[] = [];
+    let page = 1;
+    let totalCount = 0;
+    for (;;) {
+      const r = listMeasurementsPaged({
+        page,
+        pageSize,
+        sort: 'downloadMbps',
+        sortDir,
+        filters: {},
+      });
+      totalCount = r.totalCount;
+      ids.push(...r.rows.map((row) => row.id));
+      if (r.rows.length < pageSize) {
+        break;
+      }
+      page += 1;
+    }
+    expect(ids).toHaveLength(totalCount);
+    return ids;
+  }
+
+  it('uses id as tie-breaker so paging over equal sort values is stable (asc)', () => {
+    insertTiedRows(6);
+    const ids = collectAllPages('asc', 3);
+    // downloadMbps: ids 1/5-10 share 50, then 200 (id2), 500 (id3), NULL (id4 last).
+    expect(ids).toEqual([1, 5, 6, 7, 8, 9, 10, 2, 3, 4]);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it('uses id as tie-breaker so paging over equal sort values is stable (desc)', () => {
+    insertTiedRows(6);
+    const ids = collectAllPages('desc', 3);
+    // desc: 500 (id3), 200 (id2), then 50s in descending id order, NULL pinned last.
+    expect(ids).toEqual([3, 2, 10, 9, 8, 7, 6, 5, 1, 4]);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it('keeps NULLs last in both directions', () => {
+    insertTiedRows(6);
+    const asc = listMeasurementsPaged({
+      page: 1,
+      pageSize: 25,
+      sort: 'downloadMbps',
+      sortDir: 'asc',
+      filters: {},
+    });
+    const desc = listMeasurementsPaged({
+      page: 1,
+      pageSize: 25,
+      sort: 'downloadMbps',
+      sortDir: 'desc',
+      filters: {},
+    });
+    expect(asc.rows[asc.rows.length - 1].downloadMbps).toBeNull();
+    expect(desc.rows[desc.rows.length - 1].downloadMbps).toBeNull();
+  });
+
+  it('returns the same page for repeated identical requests', () => {
+    insertTiedRows(6);
+    const q = { page: 2, pageSize: 3, sort: 'downloadMbps', sortDir: 'asc', filters: {} } as const;
+    const first = listMeasurementsPaged(q);
+    const second = listMeasurementsPaged(q);
+    expect(first.rows.map((r) => r.id)).toEqual(second.rows.map((r) => r.id));
+    expect(first.totalCount).toBe(second.totalCount);
+  });
+
+  it('count and page rows reflect the same filtered result set', () => {
+    insertTiedRows(6);
+    const ids: number[] = [];
+    let page = 1;
+    let totalCount = 0;
+    for (;;) {
+      const r = listMeasurementsPaged({
+        page,
+        pageSize: 4,
+        sort: 'timestamp',
+        sortDir: 'asc',
+        filters: { status: ['success'], server: 'paris' },
+      });
+      totalCount = r.totalCount;
+      ids.push(...r.rows.map((row) => row.id));
+      if (r.rows.length < 4) {
+        break;
+      }
+      page += 1;
+    }
+    expect(ids).toHaveLength(totalCount);
+    expect(totalCount).toBe(7);
   });
 });

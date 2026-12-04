@@ -1,4 +1,4 @@
-import { and, asc, desc, gte, inArray, like, lt, lte, sql } from 'drizzle-orm';
+import { and, asc, desc, gte, inArray, isNotNull, like, lt, lte, notInArray, or, sql } from 'drizzle-orm';
 
 import { getDb } from './db/client';
 import { alerts, type Measurement, measurements } from './db/schema';
@@ -35,11 +35,33 @@ export function cutoffForRetentionDays(retentionDays: number, now: Date = new Da
 
 function purgeMeasurementsOlderThan(cutoff: Date): number {
   const db = getDb();
-  const m = db.delete(measurements).where(lt(measurements.timestamp, cutoff)).run() as unknown as {
-    changes: number;
-  };
-  db.delete(alerts).where(lt(alerts.timestamp, cutoff)).run();
-  return m.changes;
+  // Alerts are handled first, inside the same transaction as the measurement
+  // delete. An alert is removed when either:
+  //  - its own timestamp is older than the cutoff (existing retention rule), or
+  //  - the measurement it points at will no longer exist after the purge.
+  // Handling alerts first guarantees no alert keeps a measurement_id that
+  // references a row deleted below. Any failure rolls the whole purge back,
+  // leaving both tables in their pre-purge state.
+  return db.transaction((tx) => {
+    const survivingMeasurements = tx
+      .select({ id: measurements.id })
+      .from(measurements)
+      .where(gte(measurements.timestamp, cutoff));
+
+    tx.delete(alerts)
+      .where(
+        or(
+          lt(alerts.timestamp, cutoff),
+          and(isNotNull(alerts.measurementId), notInArray(alerts.measurementId, survivingMeasurements)),
+        ),
+      )
+      .run();
+
+    const m = tx.delete(measurements).where(lt(measurements.timestamp, cutoff)).run() as unknown as {
+      changes: number;
+    };
+    return m.changes;
+  });
 }
 
 export function purgeByRetention(retentionDays: number, now: Date = new Date()): number {
@@ -97,9 +119,13 @@ export function listMeasurementsPaged(query: TableQuery): {
 
   const where = conds.length > 0 ? and(...conds) : undefined;
 
+  // Deterministic ordering: order by the selected column (NULLs always last,
+  // regardless of direction), then by id as a tie-breaker so rows sharing a
+  // sort value keep the same relative position on every page request.
   const sortCol = SORT_MAP[query.sort];
   const nullsLast = sql`case when ${sortCol} is null then 1 else 0 end`;
-  const orderClauses = [nullsLast, query.sortDir === 'asc' ? asc(sortCol) : desc(sortCol)];
+  const direction = query.sortDir === 'asc' ? asc : desc;
+  const orderClauses = [nullsLast, direction(sortCol), direction(measurements.id)];
 
   const countRow = db.select({ n: sql<number>`count(*)` }).from(measurements).where(where).get() as
     | { n: number }
